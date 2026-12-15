@@ -263,7 +263,88 @@ Rescoring the deployed tables through the pipeline matched the estimates: distil
 - **Weighting matters a lot.** It moves capture from negative to 66% of SLSQP's. Lagrangian regret is the best tried: the profit a row gains, at the solved λ, from moving to its own optimum. It can be passed through the existing `weights` option.
 - **Against the decision rule below:** route A does not reach 90% on this book with any weighting tried. Polishing reaches 97% of SLSQP's uplift but is slower than SLSQP alone.
 
-The renewal book and a richer structure (more tables, or route B) are still to run. Route A's case rests on books where the tables can express more of the individual optimum.
+Route A's case rests on books where the tables can express more of the individual optimum.
+
+### Second result: notebook 03's renewal book (route A)
+
+The setup:
+
+- **Book:** 86,889 vehicles, the in-force book aged one year, priced from the tables notebook 02 saved.
+- **Structure, grid and bounds:** as in the first result. Each grid factor is the full demand multiplier (both tables together).
+- **Target:** today's conversion of 75.860%.
+- **Flat rows:** 59.1% of vehicles have the same profit at every grid point (69.6% of the 0–5 tenure band). This is lower than notebook 03's held share because this grid is wider.
+
+| Run | Expected profit uplift per vehicle | Share of SLSQP's uplift | Time |
+|---|---|---|---|
+| SLSQP | +0.837 | 100% | 54–75 s |
+| SLSQP, best of 6 random starts | +0.871 | 104% | 29–63 s per start |
+| Nelder-Mead (penalty 1e7) | +0.660 | 79% | 53 s |
+| Nelder-Mead (penalty 1e5) | +1.967, but misses the target (75.63%) | not comparable | 44 s |
+| distill, sample weights | +0.704 | 84% | 2 s |
+| distill, weights = curvature at the optimum | +0.445 | 53% | 2 s |
+| distill, weights = expected profit | +0.326 | 39% | 2 s |
+| distill, weights = Lagrangian regret vs today's price | −0.387 | negative | 2 s |
+| distill, sample weights, flat-row filter switched off | +0.165 | 20% | 2 s |
+| distill + polish (sample weights) | +0.859 | 103% | 27–32 s |
+| Individual (ceiling) | +10.345 | | 1 s |
+
+With the tenure table held at today's values (`fixed_factors`), as the renewal-pricing rules below require:
+
+| Run | Expected profit uplift per vehicle | Share of SLSQP's uplift | Time |
+|---|---|---|---|
+| SLSQP | +0.337 | 100% | 17 s |
+| distill, sample weights | +0.209 | 62% | 2 s |
+| distill + polish | +0.298 | 89% | 21 s |
+
+Rescoring the deployed tables through the pipeline matched the estimates to within 0.002 per vehicle for every run checked. These were all runs that refit tenure.
+
+**What it shows.**
+
+- **The structure is still the limit.** The best tables found capture 8.4% of the individual uplift.
+- **The flat-row filter is needed.** Without it, distill loses about three quarters of its uplift.
+- **No weighting wins on both books.** Regret weights were the best on the origination book and lose money here. Sample weights, the default, are the best here.
+- **Polish helps mainly by changing the starting point.** SLSQP from today's tables gave the lowest uplift of seven starts. Every random start did about as well as polish, or better.
+- **The relativities are poorly determined.** SLSQP and distill + polish earn similar profit with a 0–5 tenure value of 0.90 and 1.03 respectively. Most of those premiums are held by the cap or floor, so the table value barely changes what customers pay. Do not read these relativities as demand effects.
+- **Against the decision rule below:** route A alone misses 90%. With polish it beats SLSQP in less time when tenure is refitted, but not when tenure is held fixed.
+
+### Third result: GLM and GAM on the renewal book (route B)
+
+Same book, grid and target as the second result. The models were fitted offline with glum 3.4.1 (gamma, log link, flat rows at zero weight, sample weights), then calibrated and scored with the shared helpers.
+
+- **Variables used:** driver age, tenure, occupation, usage, mileage, excess, vehicle value, vehicle age, make, fuel, claims count, hire-car cover and fleet size. No approved list exists yet, so this is an assumed one.
+- **Left out:** gender, location and demographic fields, competitor premium and previous premium.
+- **Tenure fixed** means today's tenure table stays in the price as an offset. This is the case that matters for renewals.
+
+| Structure | Parameters | Uplift, tenure refitted | Capture | Uplift, tenure fixed | Capture |
+|---|---|---|---|---|---|
+| Today's 2 tables, distill | 9 | +0.704 | 6.8% | +0.209 | 2.0% |
+| Today's 2 tables, SLSQP | 9 | +0.837 | 8.1% | +0.337 | 3.3% |
+| **13 tables, distill** | 70 | +1.781 | 17.2% | +1.249 | 12.1% |
+| GLM, numeric variables binned | 60 / 58 | +1.697 | 16.4% | +1.161 | 11.2% |
+| GAM, splines | 86 / 75 | +1.707 | 16.5% | +1.271 | 12.3% |
+| GAM with age × usage and tenure × usage | 111 | +1.729 | 16.7% | not run | |
+| GAM, optimised directly on profit | 86 / 75 | +2.422 | 23.4% | +2.062 | 19.9% |
+
+Uplift is expected profit per vehicle. Capture is the share of the individual uplift (+10.345). Where two parameter counts are shown, the second is with tenure fixed.
+
+The 13-table row is `method="distill"` with one table per variable above, and the numeric variables other than age and tenure in 8 quantile bands. Those extra tables do not exist in the demand layer today.
+
+**Checks.**
+
+- A GLM on today's two tables gives +0.703, the same as distill.
+- On held-out policies (five folds, split by policy) the fitted models lose less than 2% of their uplift, and the directly optimised GAMs lose 3–5%. The 13-table run was not scored held-out.
+- Capping the fitted models to the two tables' reachable range (0.81–1.21) changes the uplift by less than 0.01.
+- Rescoring through the pipeline gave +1.705 for the GAM, +1.269 with tenure fixed and +2.449 for the directly optimised GAM with tenure refitted. The 13-table run was not rescored.
+
+**What it shows.**
+
+- **More variables help; smooth curves do not.** Thirteen tables do as well as the GAM, so route A can reach the same result without any asterisk-core work.
+- **A few variables carry most of it.** With tenure fixed, adding hire-car cover alone takes distill from +0.209 to +0.656. Adding occupation reaches +0.818, vehicle value +0.942, usage +1.021 and fuel +1.067.
+- **The fit now matters too.** The GAM optimised directly on profit earns about 60% more than the fitted GAM with tenure fixed. With two tables there was little to gain from this.
+- **Most of the individual uplift is not rating structure.** Diagnostic models that also see technical premium, and its position against the competitor premium and last year's premium, capture 68–72%. A GBM limited to the rating variables captures 21%. The gap is pricing on market position, which the guardrails exclude.
+- **Against the decision rule below:** route B beats today's two tables by about 10 points of capture, but has no material advantage over route A on the same variables. That does not justify building it.
+
+Still to run: polishing the 13-table structure, and the same comparison on the origination book.
 
 **Proposed decision rule (for the owner to confirm).**
 
