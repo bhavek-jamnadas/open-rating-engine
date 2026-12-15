@@ -1254,6 +1254,38 @@ class SourceColumn(BasePricingLayer):
 # RatingTablesLayer
 # ---------------------------------------------------------------------------
 
+def _checked_formula(name, rating_tables, formula) -> Optional[str]:
+    """Return ``formula`` once it passes the allowlist, or ``None`` for no formula.
+
+    Shared by ``RatingTablesLayer.__init__`` and ``__setstate__``, so a layer
+    built in this process and one loaded from a pickle meet the same checks.
+    """
+    if formula is None:
+        return None
+    if not isinstance(formula, str) or not formula.strip():
+        raise ValueError(
+            f"Layer '{name}': formula must be a non-empty string when provided"
+        )
+    if not isinstance(rating_tables, dict):
+        raise ValueError(f"Layer '{name}': rating_tables must be a non-empty dict")
+    reserved = {"np", "pd"}
+    for tbl_name in rating_tables:
+        if not isinstance(tbl_name, str) or not tbl_name.isidentifier() or tbl_name in reserved:
+            raise ValueError(
+                f"Layer '{name}': rating table name '{tbl_name}' is not a valid "
+                f"Python identifier or shadows a reserved name (np, pd)"
+            )
+    try:
+        check_expression(formula)
+    except SyntaxError as exc:
+        raise ValueError(
+            f"Layer '{name}': formula has invalid Python syntax: {exc}"
+        ) from exc
+    except UnsafeExpressionError as exc:
+        raise UnsafeExpressionError(f"Layer '{name}': {exc}") from exc
+    return formula
+
+
 class RatingTablesLayer(ColumnCalculation):
     """
     Applies a set of rating tables to produce a combined output column.
@@ -1378,30 +1410,7 @@ class RatingTablesLayer(ColumnCalculation):
                 )
         self.rating_tables = rating_tables
 
-        # --- formula validation
-        if formula is not None:
-            if not isinstance(formula, str) or not formula.strip():
-                raise ValueError(
-                    f"Layer '{name}': formula must be a non-empty string when provided"
-                )
-            reserved = {"np", "pd"}
-            for tbl_name in rating_tables:
-                if not tbl_name.isidentifier() or tbl_name in reserved:
-                    raise ValueError(
-                        f"Layer '{name}': rating table name '{tbl_name}' is not a valid "
-                        f"Python identifier or shadows a reserved name (np, pd)"
-                    )
-            try:
-                check_expression(formula)
-            except SyntaxError as exc:
-                raise ValueError(
-                    f"Layer '{name}': formula has invalid Python syntax: {exc}"
-                ) from exc
-            except UnsafeExpressionError as exc:
-                raise UnsafeExpressionError(f"Layer '{name}': {exc}") from exc
-            self._formula_code = formula
-        else:
-            self._formula_code = None
+        self._formula_code = _checked_formula(name, rating_tables, formula)
         self.formula = formula
 
         # --- default_values validation + normalisation
@@ -1437,6 +1446,51 @@ class RatingTablesLayer(ColumnCalculation):
             "dependencies": dependencies,
             "description": description,
         }
+
+    def __setstate__(self, state):
+        """Restore a pickled (or deep-copied) layer, re-checking its formula.
+
+        The formula is taken from its text, ``formula``, and checked exactly as
+        the constructor checks it, so a layer saved by any engine version scores
+        only a formula the allowlist accepts. A refused formula, or a stored
+        state that disagrees with itself, fails the load rather than scoring.
+
+        Before 3.1.0 the layer stored ``_formula_code`` as bytecode compiled with
+        no allowlist. Bytecode cannot be checked, so it is discarded unread and
+        never run; only its presence is used, to require the formula text.
+        """
+        if not isinstance(state, dict):
+            raise TypeError(
+                f"RatingTablesLayer state must be a dict, not {type(state).__name__}"
+            )
+        state = dict(state)
+        missing = object()
+        stored = state.pop("_formula_code", missing)
+        name = state.get("name", "<unnamed>")
+        formula = state.get("formula")
+        if stored is missing:
+            pass  # nothing stored to disagree with: the checked text decides
+        elif stored is None:
+            if formula is not None:
+                raise ValueError(
+                    f"Layer '{name}': pickled layer has a formula but no compiled "
+                    f"formula; refusing to load an inconsistent layer"
+                )
+        elif isinstance(stored, str):
+            if stored != formula:
+                raise ValueError(
+                    f"Layer '{name}': pickled layer's compiled formula does not match "
+                    f"its formula text; refusing to load an inconsistent layer"
+                )
+        elif formula is None:
+            # Legacy bytecode with no text to rebuild from: the layer would
+            # silently multiply its tables instead of applying its formula.
+            raise ValueError(
+                f"Layer '{name}': pickled before 3.1.0 without its formula text; "
+                f"rebuild the layer and save the pipeline again"
+            )
+        self.__dict__.update(state)
+        self._formula_code = _checked_formula(name, state.get("rating_tables"), formula)
 
     def _compute_result(
         self,

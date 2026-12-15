@@ -251,7 +251,20 @@ def check_expression(source: Union[str, ast.AST]) -> None:
     raised as :class:`SyntaxError`, unchanged. Returns ``None`` when the formula
     is allowed; it does not check that the names it reads exist.
     """
-    _check_tree(source if isinstance(source, ast.AST) else _parse(source))
+    if isinstance(source, ast.AST):
+        _check_tree(source)
+    elif isinstance(source, str):
+        _check_text(source)
+    else:
+        _parse(source)  # raises: a formula must be a string
+
+
+@lru_cache(maxsize=2048)
+def _check_text(source: str) -> None:
+    # Cached: a layer re-checks its formula each time it is unpickled or
+    # deep-copied, and the optimizers deep-copy the pipeline per evaluation.
+    # A refused formula raises, and lru_cache stores nothing for it.
+    _check_tree(_parse(source))
 
 
 @lru_cache(maxsize=2048)
@@ -264,6 +277,13 @@ def _compile_text(source: str) -> CodeType:
 def _compile(source: Union[str, ast.AST]) -> CodeType:
     if isinstance(source, str):
         return _compile_text(source)
+    if not isinstance(source, ast.AST):
+        # Above all a code object: a pipeline pickled before 3.1.0 carries one,
+        # compiled with no allowlist. Its bytecode cannot be checked, so it is
+        # refused rather than run (RatingTablesLayer recompiles from the text).
+        raise UnsafeExpressionError(
+            f"a formula must be text or a parsed expression, not {type(source).__name__}"
+        )
     node = source.body if isinstance(source, ast.Expression) else source
     tree = ast.Expression(body=node)
     _check_tree(tree)

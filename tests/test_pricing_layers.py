@@ -779,6 +779,97 @@ def test_rating_tables_roundtrip(sample_rating_tables):
     assert rebuilt.formula == "risk_usage_mult['value']"
 
 
+# --- pickles: a layer saved by any version scores only allowlisted formulas.
+# Before 3.1.0 `_formula_code` held bytecode compiled with no allowlist. Plain
+# pickle cannot write a code object; pipelines are saved with cloudpickle, so
+# these tests build the legacy pickles the same way.
+
+_USAGE = pd.DataFrame({"risk_usage": ["Private", "Rideshare"]})
+
+
+def _usage_layer(sample_rating_tables, formula="risk_usage_mult['value'] * 2"):
+    return RatingTablesLayer(
+        "rt", "risk", "factor",
+        rating_tables={"risk_usage_mult": sample_rating_tables["risk_usage_mult"]},
+        formula=formula,
+    )
+
+
+def _factor(layer):
+    return list(layer.apply({"risk": _USAGE.copy()}, {}, {})["risk"]["factor"])
+
+
+def _reload(layer, **state):
+    """Pickle `layer` after overwriting attributes, as an older engine might have."""
+    import pickle
+
+    import cloudpickle
+
+    layer.__dict__.update(state)
+    return pickle.loads(cloudpickle.dumps(layer))
+
+
+def test_rating_tables_pickled_before_3_1_scores_from_checked_text(sample_rating_tables):
+    fresh = _usage_layer(sample_rating_tables)
+    legacy = _reload(
+        _usage_layer(sample_rating_tables),
+        _formula_code=compile(fresh.formula, "<formula>", "eval"),
+    )
+    assert legacy._formula_code == fresh.formula
+    assert _factor(legacy) == _factor(fresh) == pytest.approx([2.0, 2.6])
+
+
+def test_rating_tables_legacy_bytecode_is_never_run(sample_rating_tables):
+    # Bytecode that disagrees with the text, as a tampered pickle could carry.
+    ran = []
+    legacy = _reload(
+        _usage_layer(sample_rating_tables),
+        _formula_code=compile("ran.append(1)", "<formula>", "eval"),
+    )
+    assert _factor(legacy) == pytest.approx([2.0, 2.6])  # the text, not the bytecode
+    assert ran == []
+
+
+def test_rating_tables_legacy_pickle_with_a_refused_formula_does_not_load(sample_rating_tables):
+    from open_rating_engine.safe_eval import UnsafeExpressionError
+
+    layer = _usage_layer(sample_rating_tables)
+    bad = "risk_usage_mult['value'].__class__"
+    with pytest.raises(UnsafeExpressionError, match="Layer 'rt'"):
+        _reload(layer, formula=bad, _formula_code=compile(bad, "<formula>", "eval"))
+
+
+def test_rating_tables_legacy_bytecode_without_text_does_not_load(sample_rating_tables):
+    layer = _usage_layer(sample_rating_tables)
+    with pytest.raises(ValueError, match="pickled before 3.1.0"):
+        _reload(layer, formula=None, _formula_code=compile("1", "<formula>", "eval"))
+
+
+@pytest.mark.parametrize(
+    "state, message",
+    [
+        ({"_formula_code": "risk_usage_mult['value'] * 3"}, "does not match"),
+        ({"_formula_code": None}, "no compiled formula"),
+    ],
+)
+def test_rating_tables_inconsistent_pickle_does_not_load(sample_rating_tables, state, message):
+    with pytest.raises(ValueError, match=message):
+        _reload(_usage_layer(sample_rating_tables), **state)
+
+
+def test_rating_tables_current_layers_pickle_and_copy_unchanged(sample_rating_tables):
+    from copy import deepcopy
+
+    with_formula = _usage_layer(sample_rating_tables)
+    without = _usage_layer(sample_rating_tables, formula=None)
+    older = _usage_layer(sample_rating_tables)
+    del older.__dict__["_formula_code"]  # an engine that never stored it
+    for layer, expected in [(with_formula, [2.0, 2.6]), (without, [1.0, 1.3]), (older, [2.0, 2.6])]:
+        for copy in (_reload(layer), deepcopy(layer)):
+            assert copy._formula_code == layer.formula
+            assert _factor(copy) == pytest.approx(expected)
+
+
 # --------------------------------------------------------------------------- #
 # SourceColumn
 # --------------------------------------------------------------------------- #

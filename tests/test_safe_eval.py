@@ -163,6 +163,17 @@ def test_safe_eval_accepts_a_parsed_node():
         safe_eval(ast.parse("pd.io", mode="eval").body, {"pd": pd})
 
 
+def test_safe_eval_refuses_a_code_object_without_running_it():
+    # A pipeline pickled before 3.1.0 carries compiled bytecode; it must never run.
+    ran = []
+    code = compile("ran.append(1)", "<legacy>", "eval")  # test-only: the code under refusal
+    with pytest.raises(UnsafeExpressionError, match="not code"):
+        safe_eval(code, {"ran": ran})
+    with pytest.raises(UnsafeExpressionError, match="must be a string"):
+        check_expression(code)
+    assert ran == []
+
+
 def test_syntax_errors_stay_syntax_errors():
     with pytest.raises(SyntaxError):
         check_expression("df['a'] +")
