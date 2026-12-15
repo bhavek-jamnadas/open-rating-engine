@@ -35,6 +35,7 @@ MODULES = [
     "open_rating_engine.optimization.multi_period_individual_price_optimizer",
     "open_rating_engine.optimization.multi_period_rating_factor_price_optimizer",
     "open_rating_engine.optimization.simulate_adjustment_grid",
+    "open_rating_engine.optimization.distillation",
     "open_rating_engine.scoring_plan.expressions",
     "open_rating_engine.scoring_plan.exporter",
     "open_rating_engine.scoring_plan.parity",

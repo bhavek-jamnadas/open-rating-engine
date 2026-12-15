@@ -90,6 +90,18 @@ and scoring both use it, so they produce identical columns.
 Helpers: `simulate_adjustment_grid`, `make_demand_emulation`, `make_log_multiplier_penalty` and
 `make_log_multiplier_regularizer`.
 
+`PriceOptimizerRatingFactor.optimize(method="distill")` gets rating factors from the individual
+optimum: it runs `PriceOptimizerIndividual` on the same grid and target, fits the rating tables
+to the per-policy multipliers on the log scale, and rescales them to hit the target. Pass
+`optimizer_options={"polish": True}` to finish with SLSQP from that point. The deployed factors
+are still derived from the demand model. The design is in
+[docs/design/distilled_rating_factor_pragmatic.md](docs/design/distilled_rating_factor_pragmatic.md).
+
+Distillation helpers, for fitting any structure (rating tables, a GLM, a GAM) to an individual
+optimum: `distillation_targets` (fitting target and weights, with flat rows dropped),
+`evaluate_overlay` (score any per-policy overlay against the grid) and `calibrate_overlay_level`
+(the scalar that makes an overlay hit a target).
+
 Multi-period optimisers age the book each period with
 `open_rating_engine.data_processing.data_aging.apply_aging`.
 

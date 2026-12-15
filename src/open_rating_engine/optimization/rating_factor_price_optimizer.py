@@ -194,7 +194,7 @@ class PriceOptimizerRatingFactor(_RatingFactorDecisionSpace):
         row_con = self._interp_at_eff(self.input.constraint_array, eff)
         return np.average(row_con, weights=self.input.sample_weights)
 
-    _SUPPORTED_METHODS = ("SLSQP", "L-BFGS-B", "Nelder-Mead")
+    _SUPPORTED_METHODS = ("SLSQP", "L-BFGS-B", "Nelder-Mead", "distill")
 
     def optimize(
         self,
@@ -205,7 +205,47 @@ class PriceOptimizerRatingFactor(_RatingFactorDecisionSpace):
         optimizer_options=None,
         save_to_log=True,
         slsqp_options=None,
+        x0=None,
     ):
+        """Find rating-factor multipliers that maximise the objective at
+        ``target_constraint``.
+
+        Parameters
+        ----------
+        target_constraint : float
+            Sample-weighted average constraint value to hit (e.g. conversion rate).
+        bounds : (lo, hi) or dict[factor, (lo, hi)]
+            Bounds on every decision multiplier.
+        method : {"SLSQP", "L-BFGS-B", "Nelder-Mead", "distill"}
+            ``"SLSQP"`` enforces the constraint exactly; ``"L-BFGS-B"`` and
+            ``"Nelder-Mead"`` add ``constraint_penalty_weight * gap**2`` instead.
+            ``"distill"`` runs :class:`PriceOptimizerIndividual` on the same grid and
+            target, fits the rating tables to its per-row multipliers (weighted least
+            squares on the log scale), then rescales the fitted tables by one scalar to
+            hit the target (design: ``docs/design/distilled_rating_factor_pragmatic.md``).
+        optimizer_options : dict, optional
+            Passed to ``scipy.optimize.minimize`` for the scipy methods. For
+            ``"distill"`` the keys are:
+
+            - ``weights`` (array (N,), default ``sample_weights``): fitting weight per row;
+            - ``fixed_factors`` (tuple of factor names): tables held at their initial values;
+            - ``polish`` (bool, default False): run SLSQP from the distilled tables;
+            - ``polish_options`` (dict): ``options`` for that SLSQP run;
+            - ``individual_options`` (dict): ``tol``, ``max_iter``, ``lagrangian_lambda``
+              for the inner individual optimisation;
+            - ``max_iter`` (default 1000) and ``tol`` (default 1e-10): stopping rule for
+              the table fit;
+            - ``flat_tol`` (default 1e-12): rows whose objective varies by less than
+              this, relative to its size, have no preference and get zero weight.
+
+            ``"distill"`` ignores ``regularizer`` while fitting; the reported objective
+            and a polish run still include it. Diagnostics (individual ceiling, capture,
+            fit R², level factor, flat-row share) are stored on ``self.output.distill``
+            when ``save_to_log`` is true.
+        x0 : array (param_total,), optional
+            Starting point for the scipy methods (default: the initial multipliers).
+            Not used by ``"distill"``.
+        """
         if not isinstance(target_constraint, (int, float)) or isinstance(target_constraint, bool):
             raise TypeError("target_constraint must be a numeric value.")
         if method not in self._SUPPORTED_METHODS:
@@ -231,29 +271,47 @@ class PriceOptimizerRatingFactor(_RatingFactorDecisionSpace):
         flat_bounds = self._build_bounds(bounds)
         sample_weights = self.input.sample_weights
 
-        if method == "SLSQP":
-            constraints = [{
-                "type": "eq",
-                "fun": lambda x, t=target_constraint: self._constraint_value(x) - t,
-            }]
-            fn = self._objective_fn
-        else:
-            constraints = ()
-            weight = float(constraint_penalty_weight)
-            fn = (
-                lambda x, t=target_constraint, w=weight: (
-                    self._objective_fn(x) + w * (self._constraint_value(x) - t) ** 2
+        if x0 is not None:
+            if method == "distill":
+                raise ValueError("x0 is not used by method='distill'; omit it.")
+            x0 = np.asarray(x0, dtype=float)
+            if x0.shape != (self.input.param_total,):
+                raise ValueError(
+                    f"x0 must be a 1-D array of length {self.input.param_total}; got shape {x0.shape}."
                 )
-            )
 
-        result = minimize(
-            fn,
-            x0=self.input.initial_flat,
-            method=method,
-            bounds=flat_bounds,
-            constraints=constraints,
-            options=optimizer_options or {},
-        )
+        distill_diagnostics = None
+        if method == "distill":
+            # Imported here, not at module level: _distill -> distillation imports this module.
+            from ._distill import run_distill
+
+            result, distill_diagnostics = run_distill(
+                self, target_constraint, flat_bounds, optimizer_options
+            )
+        else:
+            if method == "SLSQP":
+                constraints = [{
+                    "type": "eq",
+                    "fun": lambda x, t=target_constraint: self._constraint_value(x) - t,
+                }]
+                fn = self._objective_fn
+            else:
+                constraints = ()
+                weight = float(constraint_penalty_weight)
+                fn = (
+                    lambda x, t=target_constraint, w=weight: (
+                        self._objective_fn(x) + w * (self._constraint_value(x) - t) ** 2
+                    )
+                )
+
+            result = minimize(
+                fn,
+                x0=self.input.initial_flat if x0 is None else x0,
+                method=method,
+                bounds=flat_bounds,
+                constraints=constraints,
+                options=optimizer_options or {},
+            )
 
         if not result.success:
             warnings.warn(f"{method} did not converge: {result.message}")
@@ -304,6 +362,8 @@ class PriceOptimizerRatingFactor(_RatingFactorDecisionSpace):
         summary = pd.DataFrame(summary_data)
 
         if save_to_log:
+            if distill_diagnostics is not None:
+                self.output.distill = distill_diagnostics
             self.output.optimal_array = x_opt
             self.output.optimal_multipliers = optimal_multipliers
             self.output.output_optimized = output_df
