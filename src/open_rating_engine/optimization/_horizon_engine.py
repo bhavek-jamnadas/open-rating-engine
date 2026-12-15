@@ -121,6 +121,12 @@ def _pipeline_output_columns(pipeline):
     return outputs
 
 
+def _empty_like(basket):
+    """``basket`` with every table cut to zero rows (columns and dtypes kept): the
+    renewal book of a run that has none."""
+    return {table: df.iloc[:0] for table, df in basket.items()}
+
+
 def _npv_distribution_summary(samples, percentiles, var_alpha):
     """Reduce an array of Monte-Carlo NPV samples to summary + tail risk metrics.
 
@@ -193,13 +199,32 @@ class _MultiPeriodHorizonEngine(_RatingFactorDecisionSpace):
         and re-applied each period to the previous period's scored book (see
         :meth:`_aging_rule_split`).
 
+        ``data_rn=None`` simulates new business on its own: the whole NB batch is
+        carried from period 1 and aged with ``aging_rules_rn`` like any renewal.
+        Runoff only, since going concern is defined around an in-force book.
+
         Subclasses call ``super().__init__(...)`` and add their solver-specific
         state on top (e.g. the rating-factor optimizer appends the objective and
         regularizer to ``self.parameters``); the per-policy individual optimizer
         needs nothing more.
         """
+        if new_business_mode not in _NEW_BUSINESS_MODES:
+            raise ValueError(
+                f"new_business_mode must be one of {list(_NEW_BUSINESS_MODES)}; got {new_business_mode!r}."
+            )
+
         data_nb = self._validate_basket(data_nb, "data_nb")
-        data_rn = self._validate_basket(data_rn, "data_rn")
+        if data_rn is None:
+            if new_business_mode != "runoff":
+                raise ValueError(
+                    "data_rn=None (new business only) needs new_business_mode='runoff'; "
+                    f"{new_business_mode!r} needs a renewal book."
+                )
+            data_rn = _empty_like(data_nb)
+        else:
+            # A supplied book must have rows: one that loaded empty is a mistake,
+            # not a request for a new-business-only run.
+            data_rn = self._validate_basket(data_rn, "data_rn")
         id_columns = self._validate_id_columns(id_columns, data_nb)
 
         if not isinstance(n_periods, int) or isinstance(n_periods, bool) or n_periods < 1:
@@ -207,11 +232,6 @@ class _MultiPeriodHorizonEngine(_RatingFactorDecisionSpace):
 
         aging_rules_rn = self._validate_aging_rules(aging_rules_rn, "aging_rules_rn", required=True)
         aging_rules_nb = self._validate_aging_rules(aging_rules_nb, "aging_rules_nb", required=False)
-
-        if new_business_mode not in _NEW_BUSINESS_MODES:
-            raise ValueError(
-                f"new_business_mode must be one of {list(_NEW_BUSINESS_MODES)}; got {new_business_mode!r}."
-            )
 
         for nm, val in (
             ("discount_rate", discount_rate),
@@ -285,6 +305,18 @@ class _MultiPeriodHorizonEngine(_RatingFactorDecisionSpace):
         if all(len(df) == 0 for df in cleaned.values()):
             raise ValueError(f"{name} contains no rows.")
         return cleaned
+
+    @staticmethod
+    def _scored_renewals(scored_data_nb, scored_data_rn, data_rn):
+        """The scored renewal book ``from_pipeline`` reads columns and keys from.
+        ``None`` for both renewal arguments means a new-business-only run, whose
+        renewal book is the scored NB one with no rows."""
+        if (scored_data_rn is None) != (data_rn is None):
+            raise ValueError(
+                "data_rn and scored_data_rn must both be given, or both be None "
+                "for a new-business-only run."
+            )
+        return _empty_like(scored_data_nb) if scored_data_rn is None else scored_data_rn
 
     @staticmethod
     def _validate_aging_rules(rules, name, *, required):

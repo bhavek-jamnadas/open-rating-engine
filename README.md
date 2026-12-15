@@ -103,7 +103,9 @@ optimum: `distillation_targets` (fitting target and weights, with flat rows drop
 (the scalar that makes an overlay hit a target).
 
 Multi-period optimisers age the book each period with
-`open_rating_engine.data_processing.data_aging.apply_aging`.
+`open_rating_engine.data_processing.data_aging.apply_aging`. To optimise a new-business batch on
+its own, pass `data_rn=None` and `scored_data_rn=None`: the batch runs off over the horizon, aged
+with `aging_rules_rn`.
 
 ## Development
 

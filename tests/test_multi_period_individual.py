@@ -31,6 +31,9 @@ from open_rating_engine.optimization.multi_period_individual_price_optimizer imp
     PriceOptimizerIndividualMultiPeriod,
     make_log_multiplier_penalty,
 )
+from open_rating_engine.optimization.multi_period_rating_factor_price_optimizer import (
+    PriceOptimizerRatingFactorMultiPeriod,
+)
 from open_rating_engine.optimization._horizon_engine import _PERIOD_COL, _POLICY_ID_COL
 from open_rating_engine.optimization.simulate_adjustment_grid import (
     make_demand_emulation,
@@ -969,3 +972,100 @@ def _build_optimizer_with(nb, rn, pipe, **cols):
         data_nb=nb, data_rn=rn, n_periods=2, aging_rules_rn=_FEEDBACK_RULE,
         **{**_MP_COLS, **cols},
     )
+
+
+# --------------------------------------------------------------------------- #
+# New business only (data_rn=None, runoff)
+# --------------------------------------------------------------------------- #
+
+def _nb_batch():
+    nb, rn = _books()
+    return {"risk": pd.concat([nb["risk"], rn["risk"]], ignore_index=True)}
+
+
+def _nb_only_optimizer(batch, pipe, **kwargs):
+    return PriceOptimizerIndividualMultiPeriod.from_pipeline(
+        pipeline=pipe, layer_name="demand_multiplier",
+        scored_data_nb=pipe.predict(batch), scored_data_rn=None,
+        data_nb=batch, data_rn=None, aging_rules_rn=_FEEDBACK_RULE,
+        **{"n_periods": 5, "discount_rate": 0.1, **_MP_COLS, **kwargs},
+    )
+
+
+def test_new_business_only_matches_the_same_batch_split_across_both_books():
+    # Runoff joins both books in period 0, so which one a policy arrives in cannot matter.
+    batch = _nb_batch()
+    grid = np.linspace(0.8, 1.2, 21)
+    ids = batch["risk"]["risk_number"].tolist()
+
+    only = _nb_only_optimizer(batch, _build_individual_pipeline(["placeholder"]))
+    split = _build_optimizer(*_books(), _build_individual_pipeline(ids), n_periods=5, discount_rate=0.1)
+
+    target = only.baseline(constraint_metric="year1")["conversion"]
+    assert target == pytest.approx(split.baseline(constraint_metric="year1")["conversion"])
+    kwargs = dict(grid=grid, constraint_metric="year1", enbp_ceiling=None, tol=0.02)
+    res, ref = only.optimize(target, **kwargs), split.optimize(target, **kwargs)
+
+    mine = only.to_per_policy_table().set_index("risk_number")["value"]
+    theirs = split.to_per_policy_table().set_index("risk_number")["value"]
+    assert sorted(mine.index) == sorted(ids)              # every NB policy is priced
+    assert mine.nunique() > 1                             # and not all at one price
+    pd.testing.assert_series_equal(mine.sort_index(), theirs.sort_index())
+    for col in ("npv", "constraint", "total_volume"):
+        assert res["summary"][col].iloc[0] == pytest.approx(ref["summary"][col].iloc[0])
+
+    periods = only.output.per_period_summary
+    assert periods["renewal_weight"].iloc[0] == 0.0
+    assert (periods["new_business_weight"].iloc[1:] == 0.0).all()
+
+
+def test_new_business_only_frontier_and_monte_carlo_run():
+    opt = _nb_only_optimizer(_nb_batch(), _build_individual_pipeline(["placeholder"]))
+    target = opt.baseline()["conversion"]
+    frontier = opt.calculate_efficient_frontier([target], grid=np.linspace(0.9, 1.1, 21), enbp_ceiling=None, tol=0.02)
+    assert len(frontier) == 1
+    npv = opt.optimize(target, grid=np.linspace(0.9, 1.1, 21), enbp_ceiling=None, tol=0.02)["summary"]["npv"].iloc[0]
+    assert opt.monte_carlo_npv(n_sims=50, seed=1).deterministic_npv == pytest.approx(npv)
+
+
+def test_new_business_only_rejects_going_concern():
+    with pytest.raises(ValueError, match="needs a renewal book"):
+        _nb_only_optimizer(
+            _nb_batch(), _build_individual_pipeline(["placeholder"]), new_business_mode="going_concern"
+        )
+
+
+def test_renewal_arguments_must_be_given_or_omitted_together():
+    nb, rn = _books()
+    pipe = _build_individual_pipeline(_all_risk_numbers(nb, rn))
+    scored = pipe.predict(rn)
+    for scored_rn, data_rn in ((None, rn), (scored, None)):
+        with pytest.raises(ValueError, match="both be given, or both be None"):
+            PriceOptimizerIndividualMultiPeriod.from_pipeline(
+                pipeline=pipe, layer_name="demand_multiplier",
+                scored_data_nb=pipe.predict(nb), scored_data_rn=scored_rn,
+                data_nb=nb, data_rn=data_rn, n_periods=2, aging_rules_rn=_FEEDBACK_RULE, **_MP_COLS,
+            )
+
+
+def test_new_business_only_runs_the_rating_factor_optimizer():
+    batch = _nb_batch()
+    batch["risk"]["band"] = pd.Series(["a", "b", "a", "b", "a"], dtype=object)
+    pipe = PyfuncPricingPipeline(_context())
+    pipe.options["show_progress"] = False
+    pipe.add_parameter(RatingTablesLayer(
+        name="demand_multiplier", target_table="risk", output_column="demand_multiplier",
+        rating_tables={"band": pd.DataFrame({"band": pd.Series(["a", "b"], dtype=object), "value": [1.0, 1.0]})},
+        default_values={"band": 1.0}, dependencies=[],
+    ))
+    _add_economics(pipe)
+    opt = PriceOptimizerRatingFactorMultiPeriod.from_pipeline(
+        pipeline=pipe, layer_name="demand_multiplier",
+        scored_data_nb=pipe.predict(batch), scored_data_rn=None,
+        data_nb=batch, data_rn=None, n_periods=3, aging_rules_rn=_FEEDBACK_RULE,
+        **{k: v for k, v in _MP_COLS.items() if k != "gwp_col"},
+    )
+    base = opt.baseline()
+    res = opt.optimize(base["conversion"], progress=False)
+    assert res["summary"]["constraint"].iloc[0] == pytest.approx(base["conversion"], abs=1e-6)
+    assert res["summary"]["npv"].iloc[0] > base["npv"]

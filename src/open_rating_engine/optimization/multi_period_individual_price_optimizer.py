@@ -151,7 +151,12 @@ class PriceOptimizerIndividualMultiPeriod(_MultiPeriodHorizonEngine):
         ``data_nb`` / ``data_rn`` / ``n_periods`` / ``aging_rules_*`` / ``**kwargs``
         are forwarded to ``__init__`` (the raw baskets, horizon config, and column
         names).
+
+        For new business only, pass ``None`` for both ``data_rn`` and
+        ``scored_data_rn`` (runoff only). ``aging_rules_rn`` is still required: it
+        ages the NB batch from period 1.
         """
+        scored_data_rn = cls._scored_renewals(scored_data_nb, scored_data_rn, data_rn)
         parsed = cls._parse_rating_layer(pipeline, layer_name, scored_data_rn)
 
         # An individual overlay is one table keyed on the per-policy id. Reject the
@@ -201,6 +206,7 @@ class PriceOptimizerIndividualMultiPeriod(_MultiPeriodHorizonEngine):
         # runoff the period-0 NB ids are tuned too; under going-concern they are deliberately
         # excluded (the NB stream is rule-priced, and NB/in-force ids must stay disjoint).
         # _encode_keys keeps these labels byte-identical to the table categories.
+        data_nb, data_rn = obj.input.data_nb, obj.input.data_rn
         seed_labels = _encode_keys(data_rn[target], key_cols)
         if not going_concern:
             seed_labels = np.concatenate([seed_labels, _encode_keys(data_nb[target], key_cols)])
