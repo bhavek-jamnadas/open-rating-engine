@@ -18,6 +18,11 @@ __getattr__, __dir__, __all__ = attach(
             "make_log_multiplier_regularizer",
         ],
         ".simulate_adjustment_grid": ["simulate_adjustment_grid", "make_demand_emulation"],
+        ".distillation": [
+            "distillation_targets",
+            "evaluate_overlay",
+            "calibrate_overlay_level",
+        ],
     },
 )
 
@@ -30,6 +35,11 @@ if TYPE_CHECKING:
     from .multi_period_rating_factor_price_optimizer import (
         PriceOptimizerRatingFactorMultiPeriod,
         make_log_multiplier_regularizer,
+    )
+    from .distillation import (
+        calibrate_overlay_level,
+        distillation_targets,
+        evaluate_overlay,
     )
     from .rating_factor_price_optimizer import PriceOptimizerRatingFactor
     from .simulate_adjustment_grid import make_demand_emulation, simulate_adjustment_grid

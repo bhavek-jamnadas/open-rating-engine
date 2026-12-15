@@ -121,6 +121,25 @@ def test_init_rejects_all_empty_frames(data_rn, rn_rules):
         _make({"risk": pd.DataFrame({"a": []})}, data_rn, rn_rules)
 
 
+def test_init_rejects_a_supplied_renewal_book_with_no_rows(data_nb, rn_rules):
+    # Only an explicit None means "new business only"; an empty frame is a mistake.
+    with pytest.raises(ValueError, match="data_rn contains no rows"):
+        _make(data_nb, {"risk": data_nb["risk"].iloc[:0]}, rn_rules)
+
+
+def test_init_without_renewals_runs_off_the_new_business(data_nb, rn_rules):
+    opt = _make(data_nb, None, rn_rules, n_periods=3)
+    books = opt._age_book_trajectory()
+    assert [len(b["risk"]) for b in books] == [1, 1, 1]
+    assert [b["risk"]["transaction_type"].iloc[0] for b in books] == ["NB", "RN", "RN"]
+    assert [b["risk"]["driver_youngest_age"].iloc[0] for b in books] == [25, 26, 27]
+
+
+def test_init_without_renewals_rejects_going_concern(data_nb, rn_rules):
+    with pytest.raises(ValueError, match="needs a renewal book"):
+        _make(data_nb, None, rn_rules, new_business_mode="going_concern")
+
+
 @pytest.mark.parametrize("bad", [0, -1, 1.5, True])
 def test_init_rejects_bad_n_periods(bad, data_nb, data_rn, rn_rules):
     with pytest.raises(ValueError, match="n_periods"):
