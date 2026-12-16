@@ -463,6 +463,46 @@ class PriceOptimizerIndividualMultiPeriod(_MultiPeriodHorizonEngine):
             arrays["lifetime_gwp"] = np.column_stack(gwp_cols)
         return arrays
 
+    def build_lifetime_arrays(self, grid, *, constraint_metric="lifetime_average", n_jobs=1):
+        """Simulate the horizon once per price in ``grid`` and return the per-policy
+        lifetime arrays, to pass to :meth:`optimize` and
+        :meth:`calculate_efficient_frontier` as ``lifetime_arrays``.
+
+        This is almost all of a run's cost, and it does not depend on the target, the
+        bounds, ``enbp_ceiling``, the regularizer or the solver settings, so one result
+        serves any number of solves. ``grid`` and ``constraint_metric`` are returned with
+        the arrays so a solve can check that they are the ones it asked for. The caller is
+        responsible for the rest: the arrays are only valid for the same books, pipeline
+        and horizon settings.
+
+        Returns ``lifetime_npv`` / ``lifetime_conversion`` / ``lifetime_volume`` (and
+        ``lifetime_gwp`` when ``gwp_col`` is set), each ``(N, K)``; ``birth_weights``,
+        ``risk_keys`` and ``policy_index``, each ``(N,)``; ``grid`` ``(K,)``; and
+        ``constraint_metric``.
+        """
+        arrays = self._build_lifetime_arrays(grid, constraint_metric=constraint_metric, n_jobs=n_jobs)
+        return {**arrays, "grid": np.array(grid, dtype=float), "constraint_metric": constraint_metric}
+
+    def _check_lifetime_arrays(self, arrays, grid, constraint_metric):
+        """Refuse prebuilt arrays that do not fit this solve (see :meth:`build_lifetime_arrays`)."""
+        matrices = [n for n in _RESPONSE_KEYS if n != "lifetime_gwp" or self.parameters.gwp_col is not None]
+        vectors = ["birth_weights", "risk_keys", "policy_index"]
+        missing = [n for n in (*matrices, *vectors, "grid", "constraint_metric") if n not in arrays]
+        if missing:
+            raise ValueError(f"lifetime_arrays is missing {missing}; build it with build_lifetime_arrays().")
+        if not np.array_equal(np.asarray(arrays["grid"], dtype=float), grid):
+            raise ValueError("lifetime_arrays was built for a different grid.")
+        if arrays["constraint_metric"] != constraint_metric:
+            raise ValueError(
+                f"lifetime_arrays was built for constraint_metric={arrays['constraint_metric']!r}; "
+                f"this solve uses {constraint_metric!r}."
+            )
+        n = len(arrays["birth_weights"])
+        wrong = [k for k in matrices if np.shape(arrays[k]) != (n, grid.shape[0])]
+        wrong += [k for k in vectors if np.shape(arrays[k]) != (n,)]
+        if wrong:
+            raise ValueError(f"lifetime_arrays has the wrong shape for {wrong}.")
+
     # ------------------------------------------------------------------ #
     # Public surface, mirroring the other optimizers
     # ------------------------------------------------------------------ #
@@ -548,7 +588,8 @@ class PriceOptimizerIndividualMultiPeriod(_MultiPeriodHorizonEngine):
         cohorted["birth_weights"] = cohort_w
         return cohorted, inverse
 
-    def _make_inner(self, grid, constraint_metric, enbp_ceiling, regularizer, cohort=False, cohort_decimals=9, n_jobs=1):
+    def _make_inner(self, grid, constraint_metric, enbp_ceiling, regularizer, cohort=False, cohort_decimals=9, n_jobs=1,
+                    lifetime_arrays=None):
         """Build the lifetime arrays and the delegate :class:`PriceOptimizerIndividual`
         with the ENBP-masked / regularized objective. Shared by :meth:`optimize` and
         :meth:`calculate_efficient_frontier` so the arrays + adjustments are built once.
@@ -556,9 +597,14 @@ class PriceOptimizerIndividualMultiPeriod(_MultiPeriodHorizonEngine):
         With ``cohort=True`` the policies are first bucketed into their ``M`` distinct
         lifetime-response rows (:meth:`_cohort`); ``inverse`` maps every policy back to
         its cohort for deployment (``None`` without cohorting). ``n_jobs`` parallelises
-        the ``K`` horizon sweeps.
+        the ``K`` horizon sweeps. ``lifetime_arrays`` (from :meth:`build_lifetime_arrays`)
+        replaces the sweeps; it is only read, never changed.
         """
-        arrays = self._build_lifetime_arrays(grid, constraint_metric=constraint_metric, n_jobs=n_jobs)
+        if lifetime_arrays is None:
+            arrays = self._build_lifetime_arrays(grid, constraint_metric=constraint_metric, n_jobs=n_jobs)
+        else:
+            self._check_lifetime_arrays(lifetime_arrays, grid, constraint_metric)
+            arrays = lifetime_arrays
         work, inverse = (self._cohort(arrays, cohort_decimals) if cohort else (arrays, None))
         objective = self._adjust_objective(work["lifetime_npv"], grid, enbp_ceiling, regularizer)
         inner = PriceOptimizerIndividual(
@@ -732,7 +778,7 @@ class PriceOptimizerIndividualMultiPeriod(_MultiPeriodHorizonEngine):
 
     def _solve_core(self, target_constraint, *, grid, constraint_metric, bounds,
                     enbp_ceiling, regularizer, cohort, cohort_decimals, n_jobs,
-                    lagrangian_lambda, tol, max_iter):
+                    lagrangian_lambda, tol, max_iter, lifetime_arrays=None):
         """Lifetime inner solve: build the per-policy lifetime ``(N, K)`` arrays and run
         :class:`PriceOptimizerIndividual`'s λ-bisection over them (delegated). The path
         subclass overrides this with a per-period dynamic program. Returns
@@ -742,6 +788,7 @@ class PriceOptimizerIndividualMultiPeriod(_MultiPeriodHorizonEngine):
         inner, arrays, inverse = self._make_inner(
             grid, constraint_metric, enbp_ceiling, regularizer,
             cohort=cohort, cohort_decimals=cohort_decimals, n_jobs=n_jobs,
+            lifetime_arrays=lifetime_arrays,
         )
         result = inner.optimize(
             target_constraint=target_constraint,
@@ -774,6 +821,7 @@ class PriceOptimizerIndividualMultiPeriod(_MultiPeriodHorizonEngine):
         tol=1e-4,
         max_iter=50,
         save_to_log=True,
+        lifetime_arrays=None,
     ):
         """Optimize the per-policy lifetime multipliers against a portfolio
         conversion target.
@@ -806,7 +854,9 @@ class PriceOptimizerIndividualMultiPeriod(_MultiPeriodHorizonEngine):
         Performance (design §12): ``n_jobs`` parallelises the ``K`` horizon sweeps
         (``-1`` = all cores); ``cohort=True`` collapses policies with an identical
         lifetime response into weighted cells before the solve — *exact*, and a large
-        speed-up on books with repeated profiles.
+        speed-up on books with repeated profiles. ``lifetime_arrays``, from
+        :meth:`build_lifetime_arrays`, skips the sweeps altogether, so solving again for
+        another target costs only the solve and the one sim at the optimum.
         """
         return self._run_optimize(
             target_constraint,
@@ -823,6 +873,7 @@ class PriceOptimizerIndividualMultiPeriod(_MultiPeriodHorizonEngine):
                 lagrangian_lambda=lagrangian_lambda,
                 tol=tol,
                 max_iter=max_iter,
+                lifetime_arrays=lifetime_arrays,
             ),
         )
 
@@ -841,16 +892,18 @@ class PriceOptimizerIndividualMultiPeriod(_MultiPeriodHorizonEngine):
         lagrangian_lambda=(-1e3, 1e3),
         tol=1e-4,
         max_iter=50,
+        lifetime_arrays=None,
     ):
         """Sweep a range of conversion targets. The lifetime arrays (and the ENBP /
         regularization adjustments) are built **once** and every target is then a
         pure-NumPy λ-bisection (design §12). ``enbp_ceiling`` / ``regularizer`` /
-        ``cohort`` / ``n_jobs`` behave as in :meth:`optimize`; the frontier rows are
+        ``cohort`` / ``n_jobs`` / ``lifetime_arrays`` behave as in :meth:`optimize`; the frontier rows are
         portfolio-level, so cohorting needs no per-policy expansion here."""
         grid = self._resolve_grid(grid, bounds)
         inner, arrays, _ = self._make_inner(
             grid, constraint_metric, enbp_ceiling, regularizer,
-            cohort=cohort, cohort_decimals=cohort_decimals, n_jobs=n_jobs
+            cohort=cohort, cohort_decimals=cohort_decimals, n_jobs=n_jobs,
+            lifetime_arrays=lifetime_arrays,
         )
         frontier = inner.calculate_efficient_frontier(
             target_constraint_range, tol=tol, max_iter=max_iter, lagrangian_lambda=lagrangian_lambda

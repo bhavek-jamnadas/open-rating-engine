@@ -1069,3 +1069,67 @@ def test_new_business_only_runs_the_rating_factor_optimizer():
     res = opt.optimize(base["conversion"], progress=False)
     assert res["summary"]["constraint"].iloc[0] == pytest.approx(base["conversion"], abs=1e-6)
     assert res["summary"]["npv"].iloc[0] > base["npv"]
+
+
+# --------------------------------------------------------------------------- #
+# Prebuilt lifetime arrays (build_lifetime_arrays -> lifetime_arrays=)
+# --------------------------------------------------------------------------- #
+
+def _prebuilt_case(case):
+    if case == "new_business_only":
+        batch = _nb_batch()
+        return _nb_only_optimizer(batch, _build_individual_pipeline(["placeholder"]))
+    nb, rn = _books()
+    pipe = _build_individual_pipeline(_all_risk_numbers(nb, rn))
+    build = _build_optimizer if case == "runoff" else _build_going_concern_optimizer
+    return build(nb, rn, pipe, n_periods=3, discount_rate=0.05)
+
+
+@pytest.mark.parametrize("case", ["runoff", "going_concern", "new_business_only"])
+def test_prebuilt_lifetime_arrays_solve_exactly_like_fresh_ones(case, monkeypatch):
+    grid = np.linspace(0.9, 1.1, 11)
+    fresh, reused = _prebuilt_case(case), _prebuilt_case(case)
+    target = fresh.baseline()["conversion"]
+    arrays = fresh.build_lifetime_arrays(grid)
+    before = {k: np.array(v, copy=True) for k, v in arrays.items()}
+
+    # The prebuilt solve must never sweep the grid itself.
+    monkeypatch.setattr(
+        reused, "_build_lifetime_arrays", lambda *a, **k: pytest.fail("swept the grid again")
+    )
+    kwargs = dict(grid=grid, enbp_ceiling=1.05, regularizer=make_log_multiplier_penalty(l2_penalty=5.0), tol=0.02)
+    a = fresh.optimize(target, **kwargs)
+    b = reused.optimize(target, lifetime_arrays=arrays, **kwargs)
+
+    assert np.array_equal(a["optimal_multipliers"], b["optimal_multipliers"])
+    pd.testing.assert_frame_equal(a["summary"], b["summary"], check_exact=True)
+    pd.testing.assert_frame_equal(a["output_dataframe"], b["output_dataframe"], check_exact=True)
+    pd.testing.assert_frame_equal(fresh.to_per_policy_table(), reused.to_per_policy_table())
+
+    targets = [target * 0.99, target, target * 1.01]
+    pd.testing.assert_frame_equal(
+        fresh.calculate_efficient_frontier(targets, **kwargs),
+        reused.calculate_efficient_frontier(targets, lifetime_arrays=arrays, **kwargs),
+        check_exact=True,
+    )
+    # Only read: the same arrays serve the next solve.
+    for key, value in before.items():
+        assert np.array_equal(arrays[key], value), key
+
+
+def test_prebuilt_lifetime_arrays_that_do_not_fit_are_refused():
+    opt = _prebuilt_case("runoff")
+    grid = np.linspace(0.9, 1.1, 5)
+    arrays = opt.build_lifetime_arrays(grid)
+
+    def solve(arrays=arrays, grid=grid, **kw):
+        return opt.optimize(0.5, grid=grid, enbp_ceiling=None, tol=0.5, lifetime_arrays=arrays, **kw)
+
+    with pytest.raises(ValueError, match="different grid"):
+        solve(grid=np.linspace(0.8, 1.2, 5))
+    with pytest.raises(ValueError, match="constraint_metric"):
+        solve(constraint_metric="year1")
+    with pytest.raises(ValueError, match="missing.*risk_keys"):
+        solve(arrays={k: v for k, v in arrays.items() if k != "risk_keys"})
+    with pytest.raises(ValueError, match="wrong shape.*lifetime_npv"):
+        solve(arrays={**arrays, "lifetime_npv": arrays["lifetime_npv"][:-1]})
