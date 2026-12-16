@@ -15,6 +15,9 @@ Everything runs on a small **no-H2O** pipeline whose demand overlay is a
 per-policy ``risk_number`` rating table.
 """
 
+import gc
+import weakref
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -680,6 +683,30 @@ def test_parallel_sweep_matches_sequential():
     assert np.array_equal(seq["risk_keys"], par["risk_keys"])
 
 
+def test_the_grid_sweep_keeps_one_horizon_at_a_time(monkeypatch):
+    # A sweep's scored horizon is the whole target table: every column, policy and year.
+    # Keeping all K of them until the last one was simulated made a run's peak memory grow
+    # with the grid (prod workers ran out of memory). Each must be gone before the next.
+    nb, rn = _books()
+    pipe = _build_individual_pipeline(_all_risk_numbers(nb, rn))
+    opt = _build_optimizer(nb, rn, pipe, n_periods=3)
+    simulate = opt._simulate_and_aggregate
+    earlier, alive_at_each_sweep = [], []
+
+    def tracked(x):
+        gc.collect()
+        alive_at_each_sweep.append(sum(ref() is not None for ref in earlier))
+        agg = simulate(x)
+        earlier.append(weakref.ref(agg.df))
+        return agg
+
+    monkeypatch.setattr(opt, "_simulate_and_aggregate", tracked)
+    opt._build_lifetime_arrays(np.linspace(0.9, 1.1, 11), n_jobs=1)
+
+    assert len(alive_at_each_sweep) == 11  # every sweep went through the wrapper
+    assert max(alive_at_each_sweep) == 0
+
+
 def test_invalid_n_jobs_raises():
     nb, rn = _books()
     pipe = _build_individual_pipeline(_all_risk_numbers(nb, rn))
@@ -978,7 +1005,8 @@ def _build_optimizer_with(nb, rn, pipe, **cols):
 # New business only (data_rn=None, runoff)
 # --------------------------------------------------------------------------- #
 
-def _nb_batch():
+def _one_batch():
+    """Both books as one batch, for a run of a single book."""
     nb, rn = _books()
     return {"risk": pd.concat([nb["risk"], rn["risk"]], ignore_index=True)}
 
@@ -994,7 +1022,7 @@ def _nb_only_optimizer(batch, pipe, **kwargs):
 
 def test_new_business_only_matches_the_same_batch_split_across_both_books():
     # Runoff joins both books in period 0, so which one a policy arrives in cannot matter.
-    batch = _nb_batch()
+    batch = _one_batch()
     grid = np.linspace(0.8, 1.2, 21)
     ids = batch["risk"]["risk_number"].tolist()
 
@@ -1020,7 +1048,7 @@ def test_new_business_only_matches_the_same_batch_split_across_both_books():
 
 
 def test_new_business_only_frontier_and_monte_carlo_run():
-    opt = _nb_only_optimizer(_nb_batch(), _build_individual_pipeline(["placeholder"]))
+    opt = _nb_only_optimizer(_one_batch(), _build_individual_pipeline(["placeholder"]))
     target = opt.baseline()["conversion"]
     frontier = opt.calculate_efficient_frontier([target], grid=np.linspace(0.9, 1.1, 21), enbp_ceiling=None, tol=0.02)
     assert len(frontier) == 1
@@ -1031,7 +1059,7 @@ def test_new_business_only_frontier_and_monte_carlo_run():
 def test_new_business_only_rejects_going_concern():
     with pytest.raises(ValueError, match="needs a renewal book"):
         _nb_only_optimizer(
-            _nb_batch(), _build_individual_pipeline(["placeholder"]), new_business_mode="going_concern"
+            _one_batch(), _build_individual_pipeline(["placeholder"]), new_business_mode="going_concern"
         )
 
 
@@ -1048,9 +1076,14 @@ def test_renewal_arguments_must_be_given_or_omitted_together():
             )
 
 
-def test_new_business_only_runs_the_rating_factor_optimizer():
-    batch = _nb_batch()
+def _band_batch():
+    batch = _one_batch()
     batch["risk"]["band"] = pd.Series(["a", "b", "a", "b", "a"], dtype=object)
+    return batch
+
+
+def _rf_one_book_optimizer(*, nb=None, rn=None):
+    """A rating-factor run (one overlay table on ``band``) of the book given."""
     pipe = PyfuncPricingPipeline(_context())
     pipe.options["show_progress"] = False
     pipe.add_parameter(RatingTablesLayer(
@@ -1059,16 +1092,120 @@ def test_new_business_only_runs_the_rating_factor_optimizer():
         default_values={"band": 1.0}, dependencies=[],
     ))
     _add_economics(pipe)
-    opt = PriceOptimizerRatingFactorMultiPeriod.from_pipeline(
+    return PriceOptimizerRatingFactorMultiPeriod.from_pipeline(
         pipeline=pipe, layer_name="demand_multiplier",
-        scored_data_nb=pipe.predict(batch), scored_data_rn=None,
-        data_nb=batch, data_rn=None, n_periods=3, aging_rules_rn=_FEEDBACK_RULE,
+        scored_data_nb=None if nb is None else pipe.predict(nb),
+        scored_data_rn=None if rn is None else pipe.predict(rn),
+        data_nb=nb, data_rn=rn, n_periods=3, aging_rules_rn=_FEEDBACK_RULE,
         **{k: v for k, v in _MP_COLS.items() if k != "gwp_col"},
     )
+
+
+@pytest.mark.parametrize("book", ["nb", "rn"])
+def test_either_book_alone_runs_the_rating_factor_optimizer(book):
+    opt = _rf_one_book_optimizer(**{book: _band_batch()})
     base = opt.baseline()
     res = opt.optimize(base["conversion"], progress=False)
     assert res["summary"]["constraint"].iloc[0] == pytest.approx(base["conversion"], abs=1e-6)
     assert res["summary"]["npv"].iloc[0] > base["npv"]
+
+
+# --------------------------------------------------------------------------- #
+# Renewals only (data_nb=None, runoff)
+# --------------------------------------------------------------------------- #
+
+def _rn_only_optimizer(batch, pipe, **kwargs):
+    return PriceOptimizerIndividualMultiPeriod.from_pipeline(
+        pipeline=pipe, layer_name="demand_multiplier",
+        scored_data_nb=None, scored_data_rn=pipe.predict(batch),
+        data_nb=None, data_rn=batch, aging_rules_rn=_FEEDBACK_RULE,
+        **{"n_periods": 5, "discount_rate": 0.1, **_MP_COLS, **kwargs},
+    )
+
+
+def test_renewals_only_matches_the_same_batch_split_across_both_books():
+    # As for new business only: runoff joins both books in period 0.
+    batch = _one_batch()
+    grid = np.linspace(0.8, 1.2, 21)
+    ids = batch["risk"]["risk_number"].tolist()
+
+    only = _rn_only_optimizer(batch, _build_individual_pipeline(["placeholder"]))
+    split = _build_optimizer(*_books(), _build_individual_pipeline(ids), n_periods=5, discount_rate=0.1)
+
+    target = only.baseline(constraint_metric="year1")["conversion"]
+    assert target == pytest.approx(split.baseline(constraint_metric="year1")["conversion"])
+    kwargs = dict(grid=grid, constraint_metric="year1", enbp_ceiling=None, tol=0.02)
+    res, ref = only.optimize(target, **kwargs), split.optimize(target, **kwargs)
+
+    mine = only.to_per_policy_table().set_index("risk_number")["value"]
+    theirs = split.to_per_policy_table().set_index("risk_number")["value"]
+    assert sorted(mine.index) == sorted(ids)              # every renewal is priced
+    assert mine.nunique() > 1                             # and not all at one price
+    pd.testing.assert_series_equal(mine.sort_index(), theirs.sort_index())
+    for col in ("npv", "constraint", "total_volume"):
+        assert res["summary"][col].iloc[0] == pytest.approx(ref["summary"][col].iloc[0])
+
+    # Every policy is a renewal from the first year, so the renewal figures cover all of them.
+    periods = only.output.per_period_summary
+    assert (periods["new_business_weight"] == 0.0).all()
+    assert periods["renewal_weight"].iloc[0] == pytest.approx(batch["risk"]["sample_weights"].sum())
+    assert periods["renewal_price_multiplier"].notna().all()
+
+
+def test_renewals_only_frontier_and_monte_carlo_run():
+    opt = _rn_only_optimizer(_one_batch(), _build_individual_pipeline(["placeholder"]))
+    target = opt.baseline()["conversion"]
+    frontier = opt.calculate_efficient_frontier([target], grid=np.linspace(0.9, 1.1, 21), enbp_ceiling=None, tol=0.02)
+    assert len(frontier) == 1
+    npv = opt.optimize(target, grid=np.linspace(0.9, 1.1, 21), enbp_ceiling=None, tol=0.02)["summary"]["npv"].iloc[0]
+    assert opt.monte_carlo_npv(n_sims=50, seed=1).deterministic_npv == pytest.approx(npv)
+
+
+def test_renewals_only_rejects_going_concern():
+    with pytest.raises(ValueError, match="injects new business"):
+        _rn_only_optimizer(
+            _one_batch(), _build_individual_pipeline(["placeholder"]), new_business_mode="going_concern"
+        )
+
+
+def test_new_business_arguments_must_be_given_or_omitted_together():
+    nb, rn = _books()
+    pipe = _build_individual_pipeline(_all_risk_numbers(nb, rn))
+    scored = pipe.predict(nb)
+    for scored_nb, data_nb in ((None, nb), (scored, None)):
+        with pytest.raises(ValueError, match="both be given, or both be None for a renewals-only run"):
+            PriceOptimizerIndividualMultiPeriod.from_pipeline(
+                pipeline=pipe, layer_name="demand_multiplier",
+                scored_data_nb=scored_nb, scored_data_rn=pipe.predict(rn),
+                data_nb=data_nb, data_rn=rn, n_periods=2, aging_rules_rn=_FEEDBACK_RULE, **_MP_COLS,
+            )
+
+
+def test_a_run_needs_at_least_one_book():
+    with pytest.raises(ValueError, match="give at least one book"):
+        PriceOptimizerIndividualMultiPeriod.from_pipeline(
+            pipeline=_build_individual_pipeline(["placeholder"]), layer_name="demand_multiplier",
+            scored_data_nb=None, scored_data_rn=None,
+            data_nb=None, data_rn=None, n_periods=2, aging_rules_rn=_FEEDBACK_RULE, **_MP_COLS,
+        )
+
+
+def test_renewals_only_puts_the_first_year_under_the_rating_factor_enbp_ceiling():
+    # The ceiling bounds renewal rows. Sent in as new business, the first year would escape it.
+    batch = _band_batch()
+    rn_only, nb_only = _rf_one_book_optimizer(rn=batch), _rf_one_book_optimizer(nb=batch)
+    above = np.full(rn_only.input.param_total, 1.2)
+    assert rn_only._period_renewal_overlay_value(above, 0) == pytest.approx(1.2)
+    assert nb_only._period_renewal_overlay_value(above, 0) == 0.0  # no renewals to bound
+
+    # And a solve respects it. The premise: without the ceiling it charges more than 1.0.
+    target = rn_only.baseline()["conversion"] - 0.05
+    rn_only.optimize(target, progress=False)
+    free = rn_only._period_renewal_overlay_value(rn_only.output.optimal_array, 0)
+    assert free > 1.0 + 1e-3
+    rn_only.optimize(target, enbp_ceiling=1.0, progress=False)
+    capped = rn_only._period_renewal_overlay_value(rn_only.output.optimal_array, 0)
+    assert capped <= 1.0 + 1e-6
 
 
 # --------------------------------------------------------------------------- #
@@ -1077,15 +1214,16 @@ def test_new_business_only_runs_the_rating_factor_optimizer():
 
 def _prebuilt_case(case):
     if case == "new_business_only":
-        batch = _nb_batch()
-        return _nb_only_optimizer(batch, _build_individual_pipeline(["placeholder"]))
+        return _nb_only_optimizer(_one_batch(), _build_individual_pipeline(["placeholder"]))
+    if case == "renewals_only":
+        return _rn_only_optimizer(_one_batch(), _build_individual_pipeline(["placeholder"]))
     nb, rn = _books()
     pipe = _build_individual_pipeline(_all_risk_numbers(nb, rn))
     build = _build_optimizer if case == "runoff" else _build_going_concern_optimizer
     return build(nb, rn, pipe, n_periods=3, discount_rate=0.05)
 
 
-@pytest.mark.parametrize("case", ["runoff", "going_concern", "new_business_only"])
+@pytest.mark.parametrize("case", ["runoff", "going_concern", "new_business_only", "renewals_only"])
 def test_prebuilt_lifetime_arrays_solve_exactly_like_fresh_ones(case, monkeypatch):
     grid = np.linspace(0.9, 1.1, 11)
     fresh, reused = _prebuilt_case(case), _prebuilt_case(case)

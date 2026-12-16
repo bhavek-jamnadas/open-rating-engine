@@ -105,7 +105,9 @@ optimum: `distillation_targets` (fitting target and weights, with flat rows drop
 Multi-period optimisers age the book each period with
 `open_rating_engine.data_processing.data_aging.apply_aging`. To optimise a new-business batch on
 its own, pass `data_rn=None` and `scored_data_rn=None`: the batch runs off over the horizon, aged
-with `aging_rules_rn`.
+with `aging_rules_rn`. To optimise a renewal book on its own, pass `data_nb=None` and
+`scored_data_nb=None` instead: every policy is a renewal from the first period, so an ENBP ceiling
+covers that period too. Either is runoff only.
 
 ## Development
 

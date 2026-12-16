@@ -123,8 +123,11 @@ def _pipeline_output_columns(pipeline):
 
 def _empty_like(basket):
     """``basket`` with every table cut to zero rows (columns and dtypes kept): the
-    renewal book of a run that has none."""
+    missing book of a run that has only one, new business or renewals."""
     return {table: df.iloc[:0] for table, df in basket.items()}
+
+
+_NO_BOOK = "data_nb and data_rn are both None; give at least one book."
 
 
 def _npv_distribution_summary(samples, percentiles, var_alpha):
@@ -201,7 +204,10 @@ class _MultiPeriodHorizonEngine(_RatingFactorDecisionSpace):
 
         ``data_rn=None`` simulates new business on its own: the whole NB batch is
         carried from period 1 and aged with ``aging_rules_rn`` like any renewal.
-        Runoff only, since going concern is defined around an in-force book.
+        ``data_nb=None`` simulates the renewal book on its own, so every row is a
+        renewal from period 0 (the ENBP ceiling and the renewal reporting cover
+        all of them). Both are runoff only: going concern is defined around an
+        in-force book, and injects new business drawn from ``data_nb``.
 
         Subclasses call ``super().__init__(...)`` and add their solver-specific
         state on top (e.g. the rating-factor optimizer appends the objective and
@@ -213,17 +219,28 @@ class _MultiPeriodHorizonEngine(_RatingFactorDecisionSpace):
                 f"new_business_mode must be one of {list(_NEW_BUSINESS_MODES)}; got {new_business_mode!r}."
             )
 
-        data_nb = self._validate_basket(data_nb, "data_nb")
+        # Only an explicit None leaves a book out. A supplied book must have rows: one
+        # that loaded empty is a mistake, not a request for a one-book run.
+        if data_nb is None and data_rn is None:
+            raise ValueError(_NO_BOOK)
         if data_rn is None:
             if new_business_mode != "runoff":
                 raise ValueError(
                     "data_rn=None (new business only) needs new_business_mode='runoff'; "
                     f"{new_business_mode!r} needs a renewal book."
                 )
+            data_nb = self._validate_basket(data_nb, "data_nb")
             data_rn = _empty_like(data_nb)
+        elif data_nb is None:
+            if new_business_mode != "runoff":
+                raise ValueError(
+                    "data_nb=None (renewals only) needs new_business_mode='runoff'; "
+                    f"{new_business_mode!r} injects new business drawn from data_nb each period."
+                )
+            data_rn = self._validate_basket(data_rn, "data_rn")
+            data_nb = _empty_like(data_rn)
         else:
-            # A supplied book must have rows: one that loaded empty is a mistake,
-            # not a request for a new-business-only run.
+            data_nb = self._validate_basket(data_nb, "data_nb")
             data_rn = self._validate_basket(data_rn, "data_rn")
         id_columns = self._validate_id_columns(id_columns, data_nb)
 
@@ -307,15 +324,25 @@ class _MultiPeriodHorizonEngine(_RatingFactorDecisionSpace):
         return cleaned
 
     @staticmethod
-    def _scored_renewals(scored_data_nb, scored_data_rn, data_rn):
+    def _scored_renewals(scored_data_nb, scored_data_rn, data_nb, data_rn):
         """The scored renewal book ``from_pipeline`` reads columns and keys from.
+
         ``None`` for both renewal arguments means a new-business-only run, whose
-        renewal book is the scored NB one with no rows."""
-        if (scored_data_rn is None) != (data_rn is None):
-            raise ValueError(
-                "data_rn and scored_data_rn must both be given, or both be None "
-                "for a new-business-only run."
-            )
+        renewal book is the scored NB one with no rows. ``None`` for both
+        new-business arguments means a renewals-only run, which needs nothing from
+        the scored NB book.
+        """
+        for book, scored, data, run in (
+            ("rn", scored_data_rn, data_rn, "new-business-only"),
+            ("nb", scored_data_nb, data_nb, "renewals-only"),
+        ):
+            if (scored is None) != (data is None):
+                raise ValueError(
+                    f"data_{book} and scored_data_{book} must both be given, or both be None "
+                    f"for a {run} run."
+                )
+        if scored_data_nb is None and scored_data_rn is None:
+            raise ValueError(_NO_BOOK)
         return _empty_like(scored_data_nb) if scored_data_rn is None else scored_data_rn
 
     @staticmethod
