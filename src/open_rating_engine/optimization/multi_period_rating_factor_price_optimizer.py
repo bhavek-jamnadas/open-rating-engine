@@ -241,7 +241,8 @@ class PriceOptimizerRatingFactorMultiPeriod(_MultiPeriodHorizonEngine):
         New-business and in-force/renewal baskets in pipeline-state shape (the
         same ``{table: DataFrame}`` mapping ``pipeline.predict`` consumes).
         ``data_rn`` seeds the carried renewal book; ``None`` simulates the
-        new-business batch on its own (runoff only).
+        new-business batch on its own, and ``data_nb=None`` the renewal book on
+        its own (both runoff only). At least one must be given.
     n_periods : int
         Number of renewal periods to simulate (``>= 1``).
     aging_rules_rn : dict[str, dict]
@@ -384,9 +385,11 @@ class PriceOptimizerRatingFactorMultiPeriod(_MultiPeriodHorizonEngine):
 
         For new business only, pass ``None`` for both ``data_rn`` and
         ``scored_data_rn`` (runoff only). ``aging_rules_rn`` is still required: it
-        ages the NB batch from period 1.
+        ages the NB batch from period 1. For renewals only, pass ``None`` for both
+        ``data_nb`` and ``scored_data_nb`` (runoff only): every row is then a
+        renewal from period 0, so ``enbp_ceiling`` bounds period 0 too.
         """
-        scored_data_rn = cls._scored_renewals(scored_data_nb, scored_data_rn, data_rn)
+        scored_data_rn = cls._scored_renewals(scored_data_nb, scored_data_rn, data_nb, data_rn)
         parsed = cls._parse_rating_layer(pipeline, layer_name, scored_data_rn)
 
         obj = cls(

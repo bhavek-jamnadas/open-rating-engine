@@ -105,7 +105,8 @@ def test_init_copies_baskets_defensively(data_nb, data_rn, rn_rules):
     assert opt.input.data_rn["risk"].loc[0, "driver_youngest_age"] == 40
 
 
-@pytest.mark.parametrize("bad", [[1, 2, 3], None, {}, "frame"])
+# None is not here: data_nb=None asks for a renewals-only run (tests below).
+@pytest.mark.parametrize("bad", [[1, 2, 3], {}, "frame"])
 def test_init_rejects_non_dict_or_empty_basket(bad, data_rn, rn_rules):
     with pytest.raises(TypeError):
         _make(bad, data_rn, rn_rules)
@@ -138,6 +139,31 @@ def test_init_without_renewals_runs_off_the_new_business(data_nb, rn_rules):
 def test_init_without_renewals_rejects_going_concern(data_nb, rn_rules):
     with pytest.raises(ValueError, match="needs a renewal book"):
         _make(data_nb, None, rn_rules, new_business_mode="going_concern")
+
+
+def test_init_rejects_a_supplied_new_business_book_with_no_rows(data_rn, rn_rules):
+    # Only an explicit None means "renewals only"; an empty frame is a mistake.
+    with pytest.raises(ValueError, match="data_nb contains no rows"):
+        _make({"risk": data_rn["risk"].iloc[:0]}, data_rn, rn_rules)
+
+
+def test_init_without_new_business_runs_off_the_renewals(data_rn, rn_rules):
+    opt = _make(None, data_rn, rn_rules, n_periods=3)
+    books = opt._age_book_trajectory(cohort_target="risk")
+    assert [len(b["risk"]) for b in books] == [1, 1, 1]
+    assert [b["risk"]["driver_youngest_age"].iloc[0] for b in books] == [40, 41, 42]
+    # A renewal from the first period, not new business that graduates in the second.
+    assert [b["risk"]["__cohort"].iloc[0] for b in books] == ["rn", "rn", "rn"]
+
+
+def test_init_without_new_business_rejects_going_concern(data_rn, rn_rules):
+    with pytest.raises(ValueError, match="injects new business"):
+        _make(None, data_rn, rn_rules, new_business_mode="going_concern")
+
+
+def test_init_needs_at_least_one_book(rn_rules):
+    with pytest.raises(ValueError, match="give at least one book"):
+        _make(None, None, rn_rules)
 
 
 @pytest.mark.parametrize("bad", [0, -1, 1.5, True])

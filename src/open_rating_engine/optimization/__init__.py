@@ -18,6 +18,7 @@ __getattr__, __dir__, __all__ = attach(
             "make_log_multiplier_regularizer",
         ],
         ".simulate_adjustment_grid": ["simulate_adjustment_grid", "make_demand_emulation"],
+        ".horizon": ["simulate_horizon", "horizon_summary"],
         ".distillation": [
             "distillation_targets",
             "evaluate_overlay",
@@ -41,5 +42,6 @@ if TYPE_CHECKING:
         distillation_targets,
         evaluate_overlay,
     )
+    from .horizon import horizon_summary, simulate_horizon
     from .rating_factor_price_optimizer import PriceOptimizerRatingFactor
     from .simulate_adjustment_grid import make_demand_emulation, simulate_adjustment_grid

@@ -105,7 +105,19 @@ optimum: `distillation_targets` (fitting target and weights, with flat rows drop
 Multi-period optimisers age the book each period with
 `open_rating_engine.data_processing.data_aging.apply_aging`. To optimise a new-business batch on
 its own, pass `data_rn=None` and `scored_data_rn=None`: the batch runs off over the horizon, aged
-with `aging_rules_rn`.
+with `aging_rules_rn`. To optimise a renewal book on its own, pass `data_nb=None` and
+`scored_data_nb=None` instead: every policy is a renewal from the first period, so an ENBP ceiling
+covers that period too. Either is runoff only.
+
+`simulate_horizon` runs the same forward simulation with no overlay and no solve: the book over
+`n_periods` years at the prices the pipeline charges today. It takes the multi-period
+optimisers' book, ageing and new-business arguments plus a `target_table`, and returns one
+`{table: DataFrame}` per year with every scored table kept. On the target table each row carries
+`__period`, `__cohort` (`nb` in the year a policy is written, `rn` after), `__policy_id`,
+`__book` (the book it started in) and `__survival` (the share of its starting weight still in
+force). At today's overlay its years equal the optimisers' do-nothing `baseline()`, because both
+run one loop. `horizon_summary` reduces the stacked target tables to conversion, volume, book
+make-up and, given a profit column, discounted NPV per year.
 
 ## Development
 

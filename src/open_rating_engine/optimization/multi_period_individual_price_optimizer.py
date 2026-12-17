@@ -154,9 +154,10 @@ class PriceOptimizerIndividualMultiPeriod(_MultiPeriodHorizonEngine):
 
         For new business only, pass ``None`` for both ``data_rn`` and
         ``scored_data_rn`` (runoff only). ``aging_rules_rn`` is still required: it
-        ages the NB batch from period 1.
+        ages the NB batch from period 1. For renewals only, pass ``None`` for both
+        ``data_nb`` and ``scored_data_nb`` (runoff only).
         """
-        scored_data_rn = cls._scored_renewals(scored_data_nb, scored_data_rn, data_rn)
+        scored_data_rn = cls._scored_renewals(scored_data_nb, scored_data_rn, data_nb, data_rn)
         parsed = cls._parse_rating_layer(pipeline, layer_name, scored_data_rn)
 
         # An individual overlay is one table keyed on the per-policy id. Reject the
@@ -377,6 +378,9 @@ class PriceOptimizerIndividualMultiPeriod(_MultiPeriodHorizonEngine):
         # it once up front; the (optionally parallel) sims below then only read its
         # cache. Each sim deep-copies the pipeline, so the K sweeps are independent
         # (the ThreadPoolExecutor pattern from simulate_adjustment_grid, design §12).
+        # Each sweep is reduced as soon as it is simulated (``_harvest``): a scored
+        # horizon is the whole target table for every policy and period, and keeping
+        # all K of them made peak memory grow with the grid.
         self._demographic_trajectory()
 
         # Going-concern: restrict the per-policy harvest to the in-force renewal book.
@@ -389,17 +393,14 @@ class PriceOptimizerIndividualMultiPeriod(_MultiPeriodHorizonEngine):
         if self.parameters.new_business_mode == "going_concern":
             inforce_ids, _ = self._partition_ids()
 
-        def _scored_frame(k):
-            return self._simulate_and_aggregate(np.full(self.input.param_total, float(k))).df
+        period0_cols = list(dict.fromkeys([_POLICY_ID_COL, w_col, key_col, conv_col]))
 
-        if n_jobs == 1:
-            frames = [_scored_frame(k) for k in grid]
-        else:
-            max_workers = n_jobs if n_jobs > 0 else None
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                frames = list(executor.map(_scored_frame, [float(k) for k in grid]))
-
-        for df in frames:
+        def _harvest(k):
+            """Simulate the horizon at the constant multiplier ``k`` and reduce it at once
+            to what the arrays are built from: the per-policy sums, and each policy's
+            period-0 weight, key and conversion (both N rows, a few columns). The scored
+            horizon itself is dropped on return."""
+            df = self._simulate_and_aggregate(np.full(self.input.param_total, float(k))).df
             if inforce_ids is not None:
                 df = df[df[_POLICY_ID_COL].isin(inforce_ids)]
             ids = df[_POLICY_ID_COL].to_numpy()
@@ -416,18 +417,26 @@ class PriceOptimizerIndividualMultiPeriod(_MultiPeriodHorizonEngine):
             })
             if gwp_col is not None:                                # optional reporting only
                 frame["egwp"] = w * p * df[gwp_col].to_numpy(dtype=float) / disc  # discounted expected premium
-            grouped = frame.groupby(_POLICY_ID_COL, sort=True)
-            sums = grouped.sum()
+            sums = frame.groupby(_POLICY_ID_COL, sort=True).sum()
+            # Select the columns before indexing, so no full-width copy outlives the call.
+            period0 = df.loc[df[_PERIOD_COL] == 0, period0_cols].set_index(_POLICY_ID_COL)
+            return sums, period0
 
+        if n_jobs == 1:
+            harvests = (_harvest(k) for k in grid)   # lazy: one horizon alive at a time
+        else:
+            # One horizon per thread; what each returns is small, so keeping all K is fine.
+            max_workers = n_jobs if n_jobs > 0 else None
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                harvests = list(executor.map(_harvest, [float(k) for k in grid]))
+
+        for sums, period0 in harvests:
             if policy_index is None:
                 policy_index = sums.index
                 # Birth weight and the per-policy key are x-independent (the period-0
                 # exposure and the policy id), so capture them once.
-                period0 = df[df[_PERIOD_COL] == 0]
-                birth_weights = (
-                    period0.set_index(_POLICY_ID_COL)[w_col].reindex(policy_index).to_numpy(dtype=float)
-                )
-                risk_keys = period0.set_index(_POLICY_ID_COL)[key_col].reindex(policy_index).to_numpy()
+                birth_weights = period0[w_col].reindex(policy_index).to_numpy(dtype=float)
+                risk_keys = period0[key_col].reindex(policy_index).to_numpy()
 
             sums = sums.reindex(policy_index)
             total_npv = sums["npv"].to_numpy(dtype=float)
@@ -445,11 +454,7 @@ class PriceOptimizerIndividualMultiPeriod(_MultiPeriodHorizonEngine):
             elif constraint_metric == "total_discounted":
                 conv_cols.append(_per_exposure(sum_wp_disc, birth_weights))
             else:  # "year1" — first-period retention
-                y1 = (
-                    df[df[_PERIOD_COL] == 0].set_index(_POLICY_ID_COL)[conv_col]
-                    .reindex(policy_index).to_numpy(dtype=float)
-                )
-                conv_cols.append(y1)
+                conv_cols.append(period0[conv_col].reindex(policy_index).to_numpy(dtype=float))
 
         arrays = {
             "lifetime_npv": np.column_stack(npv_cols),
@@ -852,7 +857,9 @@ class PriceOptimizerIndividualMultiPeriod(_MultiPeriodHorizonEngine):
           damping over-fitting to per-policy demand noise.
 
         Performance (design §12): ``n_jobs`` parallelises the ``K`` horizon sweeps
-        (``-1`` = all cores); ``cohort=True`` collapses policies with an identical
+        (``-1`` = all cores). Each sweep is reduced to per-policy sums as soon as it is
+        simulated, so memory holds one scored horizon per thread, never all ``K``;
+        ``cohort=True`` collapses policies with an identical
         lifetime response into weighted cells before the solve — *exact*, and a large
         speed-up on books with repeated profiles. ``lifetime_arrays``, from
         :meth:`build_lifetime_arrays`, skips the sweeps altogether, so solving again for
