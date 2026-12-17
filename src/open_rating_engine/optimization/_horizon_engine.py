@@ -45,6 +45,9 @@ from ._decision_space import _RatingFactorDecisionSpace
 _PERIOD_COL = "__period"
 _COHORT_COL = "__cohort"  # "nb" (fresh new business) | "rn" (carried renewal book)
 _POLICY_ID_COL = "__policy_id"  # stable per-policy id (assigned at birth) for Monte-Carlo pivots
+# Added by :func:`simulate_horizon` only, never by the optimizers, and never fed to predict.
+_BOOK_COL = "__book"  # the basket a row was born in: "nb" | "rn" (unlike __cohort, it never changes)
+_SURVIVAL_COL = "__survival"  # the target row's weight / its weight at birth: the share still in force
 
 # New-business inflow framings (design §10.3). "runoff" values today's book and
 # its future renewals only (no new NB after period 0); "going_concern" injects a
@@ -128,6 +131,52 @@ def _empty_like(basket):
 
 
 _NO_BOOK = "data_nb and data_rn are both None; give at least one book."
+
+
+def horizon_summary(
+    df,
+    *,
+    sample_weight_col="sample_weights",
+    conversion_col="conversion_rate",
+    profit_col=None,
+    discount_rate=0.0,
+    timing_offset=0.0,
+    npv_col=None,
+):
+    """One row per period of a simulated target table: conversion, volume, weight, and the
+    book's make-up (new business against carried renewals), plus ``npv`` when there is a
+    profit to discount.
+
+    ``df`` is the target table of every period stacked, carrying ``__period`` and
+    ``__cohort`` (the optimizers' horizon frame, or :func:`simulate_horizon`'s target tables
+    concatenated). NPV is ``weight × profit / (1 + discount_rate) ** (period +
+    timing_offset)`` summed per period, the optimizers' own discounting; ``npv_col`` names a
+    column that already holds it per row. Neither given: no ``npv`` column.
+    """
+    if npv_col is None and profit_col is not None:
+        w = df[sample_weight_col].to_numpy(dtype=float)
+        profit = df[profit_col].to_numpy(dtype=float)
+        period = df[_PERIOD_COL].to_numpy(dtype=float)
+        npv_col = "__npv"
+        df = df.assign(**{npv_col: w * profit / (1.0 + discount_rate) ** (period + timing_offset)})
+
+    rows = []
+    for period, g in df.groupby(_PERIOD_COL):
+        w = g[sample_weight_col].to_numpy(dtype=float)
+        conv = g[conversion_col].to_numpy(dtype=float)
+        wsum = w.sum()
+        rows.append({
+            "period": int(period),
+            "conversion": float(np.average(conv, weights=w)) if wsum > 0 else float("nan"),
+            "volume": float(np.sum(w * conv)),
+            "weight": float(wsum),
+            # Book composition (design §10.3): fresh new-business inflow vs the
+            # carried renewal stock entering the period.
+            "new_business_weight": float(g.loc[g[_COHORT_COL] == "nb", sample_weight_col].sum()),
+            "renewal_weight": float(g.loc[g[_COHORT_COL] == "rn", sample_weight_col].sum()),
+            **({"npv": float(g[npv_col].sum())} if npv_col is not None else {}),
+        })
+    return pd.DataFrame(rows)
 
 
 def _npv_distribution_summary(samples, percentiles, var_alpha):
@@ -648,14 +697,34 @@ class _MultiPeriodHorizonEngine(_RatingFactorDecisionSpace):
             raise RuntimeError("_simulate_horizon requires an optimizer built via from_pipeline().")
 
         target = self._layer_meta["target_table"]
+        overlaid = self._apply_overlay(x, deepcopy(self.pipeline))   # μ(x) injected once, reused
+
+        scored_periods = []
+        for t, scored in self._forward_periods(overlaid):
+            scored_target = scored[target].copy()
+            scored_target[_PERIOD_COL] = t
+            scored_periods.append(scored_target)
+        return pd.concat(scored_periods, ignore_index=True)
+
+    def _forward_periods(self, pipeline):
+        """Yield ``(t, scored)`` for each period: the whole scored book, every table.
+
+        The one forward loop of the engine, shared by the optimizers (through
+        :meth:`_simulate_horizon`, which keeps the target table) and by
+        :func:`simulate_horizon` (which keeps them all). ``pipeline`` is scored as it is
+        given: the optimizers pass one with their overlay already injected.
+
+        ⚠️ The loop reads ``scored`` again after the consumer has it (the next period's
+        survivorship and feedback come from it), so a consumer copies before it changes
+        a frame.
+        """
+        target = self._layer_meta["target_table"]
         w_col = self.parameters.sample_weight_col
         conv_col = self.parameters.conversion_col
 
         trajectory = self._demographic_trajectory()                  # x-independent, cached
         feedback_rules = self._aging_rule_split().feedback
-        overlaid = self._apply_overlay(x, deepcopy(self.pipeline))   # μ(x) injected once, reused
 
-        scored_periods = []
         prev_scored = None    # last period's scored book (feedback rules read it)
         survivorship = None   # last period's conversion × weight (all rows)
         for t, demo in enumerate(trajectory):
@@ -680,15 +749,37 @@ class _MultiPeriodHorizonEngine(_RatingFactorDecisionSpace):
                 if feedback_rules:
                     self._thread_feedback(book, prev_scored, trajectory[t - 1], feedback_rules)
 
-            scored = overlaid.predict(book)
-            scored_target = scored[target].copy()
-            scored_target[_PERIOD_COL] = t
-            scored_periods.append(scored_target)
+            scored = pipeline.predict(book)
+            yield t, scored
 
             prev_scored = scored
             survivorship = scored[target][conv_col].to_numpy() * scored[target][w_col].to_numpy()
 
-        return pd.concat(scored_periods, ignore_index=True)
+    def _book_labels(self):
+        """Per period, ``{table: labels}``: the basket each row of that period's book was
+        born in, ``"nb"`` or ``"rn"``, in the book's row order.
+
+        Worked out from row counts alone, by the same two-basket rule as
+        :meth:`_age_book_trajectory` (period 0 is new business then renewals, table by
+        table; each later period is the previous one aged in order, after a fresh
+        new-business batch in going concern), so no label ever reaches ``predict``.
+        """
+        def labelled(basket, label):
+            return {tbl: np.full(len(df), label, dtype=object) for tbl, df in basket.items()}
+
+        def concat(nb, rn):
+            ordered = (*nb, *(t for t in rn if t not in nb))
+            return {t: np.concatenate([b[t] for b in (nb, rn) if t in b]) for t in ordered}
+
+        fresh = labelled(self.input.data_nb, "nb")
+        periods = [concat(fresh, labelled(self.input.data_rn, "rn"))]
+        for _ in range(1, self.parameters.n_periods):
+            carry = periods[-1]
+            if self.parameters.new_business_mode == "going_concern":
+                periods.append(concat(fresh, carry))
+            else:
+                periods.append(carry)
+        return periods
 
     @staticmethod
     def _thread_feedback(book, prev_scored, prev_demo, feedback_rules):
@@ -756,34 +847,25 @@ class _MultiPeriodHorizonEngine(_RatingFactorDecisionSpace):
         forward sim at its chosen overlay (RF at the SLSQP optimum, Individual at
         the per-policy λ optimum / a uniform baseline)."""
         w_col = self.parameters.sample_weight_col
-        conv_col = self.parameters.conversion_col
         out_col = self._layer_meta["output_column"]
 
-        rows = []
-        for period, g in agg.df.groupby(_PERIOD_COL):
+        summary = horizon_summary(
+            agg.df, sample_weight_col=w_col, conversion_col=self.parameters.conversion_col,
+            npv_col="expected_npv",
+        )
+        price, renewal_price = [], []
+        for _, g in agg.df.groupby(_PERIOD_COL):
             w = g[w_col].to_numpy(dtype=float)
-            conv = g[conv_col].to_numpy(dtype=float)
-            wsum = w.sum()
             rn = g[g[_COHORT_COL] == "rn"]
-            nb = g[g[_COHORT_COL] == "nb"]
             rn_w = rn[w_col].to_numpy(dtype=float)
-            rows.append({
-                "period": int(period),
-                "conversion": float(np.average(conv, weights=w)) if wsum > 0 else float("nan"),
-                "volume": float(np.sum(w * conv)),
-                "weight": float(wsum),
-                # Book composition (design §10.3): fresh new-business inflow vs the
-                # carried renewal stock entering the period.
-                "new_business_weight": float(nb[w_col].sum()),
-                "renewal_weight": float(rn_w.sum()),
-                "npv": float(g["expected_npv"].sum()),
-                "price_multiplier": float(np.average(g[out_col], weights=w)) if wsum > 0 else float("nan"),
-                # Renewal-only overlay — the quantity the ENBP ceiling bounds (§12).
-                "renewal_price_multiplier": (
-                    float(np.average(rn[out_col], weights=rn_w)) if rn_w.sum() > 0 else float("nan")
-                ),
-            })
-        return pd.DataFrame(rows)
+            price.append(float(np.average(g[out_col], weights=w)) if w.sum() > 0 else float("nan"))
+            # Renewal-only overlay — the quantity the ENBP ceiling bounds (§12).
+            renewal_price.append(
+                float(np.average(rn[out_col], weights=rn_w)) if rn_w.sum() > 0 else float("nan")
+            )
+        summary["price_multiplier"] = price
+        summary["renewal_price_multiplier"] = renewal_price
+        return summary
 
     # --------------------------------------------------------------------- #
     # Monte-Carlo survivorship (post-hoc risk reporting, design §10.2)
